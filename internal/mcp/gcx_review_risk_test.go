@@ -22,13 +22,13 @@ func TestReviewRiskEvidenceGCXSections(t *testing.T) {
 	for _, tc := range []struct {
 		tool    string
 		payload map[string]any
-		encode  func(map[string]any) ([]byte, error)
+		encode  func(map[string]any, int) ([]byte, error)
 	}{
 		{"review", reviewPayload(&review.ReviewReport{FileRisk: risks}), encodeReview},
 		{"review_pack", reviewPackPayload(reviewEnvelope{FileRisk: risks}), encodeReviewPack},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
-			payload, err := tc.encode(tc.payload)
+			payload, err := tc.encode(tc.payload, 0)
 			require.NoError(t, err)
 			decoder := wire.NewDecoder(bytes.NewReader(payload))
 			rows := map[string][]map[string]string{}
