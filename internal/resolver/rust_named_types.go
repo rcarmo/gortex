@@ -49,13 +49,11 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			}
 		}
 	}
-	if strings.HasPrefix(raw, "crate::") {
-		raw = strings.TrimPrefix(raw, "crate::")
+	if unqualified, ok := strings.CutPrefix(raw, "crate::"); ok {
+		raw = unqualified
 		module = ""
 	}
-	if strings.HasPrefix(raw, "self::") {
-		raw = strings.TrimPrefix(raw, "self::")
-	}
+	raw = strings.TrimPrefix(raw, "self::")
 	if module != "" {
 		raw = module + "::" + raw
 	}
