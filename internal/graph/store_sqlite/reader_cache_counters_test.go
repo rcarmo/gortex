@@ -190,6 +190,10 @@ func TestWriterCacheSampleCadenceStillObservesSkipAndReset(t *testing.T) {
 	s.stopMaintenanceLane()
 	seedWALChurnTable(t, s)
 	ctx := t.Context()
+	releaseWriter := func() {
+		require.NoError(t, s.writeMu.LockContext(ctx))
+		s.writeMu.Unlock()
+	}
 	runtimeSampler := s.writeMu.onRelease.Load()
 	s.writeMu.onRelease.Store(runtimeSampler)
 	defer s.writeMu.onRelease.Store(runtimeSampler)
@@ -198,20 +202,16 @@ func TestWriterCacheSampleCadenceStillObservesSkipAndReset(t *testing.T) {
 	// sampling is intentionally unaffected by the cadence counter.
 	before := s.writerCache.releases.Load()
 	for range writerCacheSampleEvery {
-		s.writeMu.Lock()
-		s.writeMu.Unlock()
+		releaseWriter()
 	}
 	require.Equal(t, int64(writerCacheSampleEvery), int64(s.writerCache.releases.Load()-before))
 	s.writerCache.releases.Store(0)
 	conn, err := s.writerDB.Conn(ctx)
 	require.NoError(t, err)
 	beforeSkip := s.ReaderWaitMark().WriterCacheSkipped
-	for range writerCacheSampleEvery - 1 {
-		s.writeMu.Lock()
-		s.writeMu.Unlock()
+	for range writerCacheSampleEvery {
+		releaseWriter()
 	}
-	s.writeMu.Lock()
-	s.writeMu.Unlock()
 	require.Equal(t, beforeSkip+writerCacheSampleEvery, s.ReaderWaitMark().WriterCacheSkipped)
 	require.NoError(t, conn.Close())
 }
