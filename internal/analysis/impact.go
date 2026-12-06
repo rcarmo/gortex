@@ -1,8 +1,10 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -265,12 +267,25 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 		out := make(map[string][]*graph.Edge, len(all))
 		count := 0
 		for _, id := range ids {
-			for _, edge := range all[id] {
-				if count >= limit {
-					return out, true, nil
-				}
-				out[id] = append(out[id], edge)
-				count++
+			edges := all[id]
+			if len(edges) == 0 {
+				continue
+			}
+			if count >= limit {
+				return out, true, nil
+			}
+			// Composed readers can expose an identical edge set in different
+			// storage orders. Order each visible bucket before taking the
+			// bounded prefix, so both the prefix and next frontier are stable.
+			if len(edges) > 1 {
+				edges = slices.Clone(edges)
+				slices.SortFunc(edges, compareImpactIncomingEdges)
+			}
+			n := min(len(edges), limit-count)
+			out[id] = append(out[id], edges[:n]...)
+			count += n
+			if n < len(edges) {
+				return out, true, nil
 			}
 		}
 		return out, false, nil
@@ -354,6 +369,22 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 			break
 		}
 	}
+}
+
+// compareImpactIncomingEdges orders a visible bucket for one target node.
+func compareImpactIncomingEdges(a, b *graph.Edge) int {
+	if a == nil || b == nil {
+		switch {
+		case a == b:
+			return 0
+		case a == nil:
+			return 1
+		default:
+			return -1
+		}
+	}
+	return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.From, b.From),
+		cmp.Compare(a.FilePath, b.FilePath), cmp.Compare(a.Line, b.Line), cmp.Compare(b.Confidence, a.Confidence))
 }
 
 // impactReachReader is a request reader that hides part of a store's
