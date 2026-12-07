@@ -374,10 +374,10 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 // compareImpactIncomingEdges orders a visible bucket for one target node.
 func compareImpactIncomingEdges(a, b *graph.Edge) int {
 	if a == nil || b == nil {
-		switch {
-		case a == b:
+		switch a {
+		case b:
 			return 0
-		case a == nil:
+		case nil:
 			return 1
 		default:
 			return -1
