@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -108,4 +109,98 @@ fn check() {
 	for _, edge := range g.GetOutEdges(fn.ID) {
 		require.NotEqual(t, file+"::Rollback.survivor", edge.To)
 	}
+}
+
+func TestRustAssertedFieldsIgnoreUsesOutsideTheFileRoot(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `mod other;
+pub struct Outcome { pub rollback: bool }
+fn make() -> Outcome { todo!() }
+fn sibling() { use crate::other::Outcome; }
+mod inline { use crate::other::Outcome; }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+		"demo/src/other.rs": `pub struct Outcome { pub rollback: bool }`,
+	})
+	require.Equal(t, 1, resolveRustAssertedFields(g, nil))
+	got := ""
+	for edge := range g.EdgesByKind(graph.EdgeReferences) {
+		if edge.From == lib+"::check" && edge.Meta["via"] == rustAssertedFieldVia {
+			got = edge.To
+		}
+	}
+	require.Equal(t, lib+"::Outcome.rollback", got)
+}
+
+func TestRustAssertedFieldsDoNotTreatBinariesAsLibraryModules(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	const bin = "demo/src/main.rs"
+	const child = "demo/src/bin/tool/action.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub struct Outcome { pub rollback: bool }
+fn make() -> crate::Outcome { todo!() }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+		bin: `struct Outcome { rollback: bool }
+fn make() -> crate::Outcome { todo!() }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+		"demo/src/bin/tool/main.rs": `mod action;
+pub struct Outcome { pub rollback: bool }`,
+		child: `use crate::Outcome;
+fn make() -> Outcome { todo!() }
+#[test]
+fn check() { let outcome = make(); assert!(outcome.rollback); }`,
+	})
+	require.Equal(t, 1, resolveRustAssertedFields(g, nil))
+	got := make(map[string]string)
+	for edge := range g.EdgesByKind(graph.EdgeReferences) {
+		if edge.Meta["via"] == rustAssertedFieldVia {
+			got[edge.From] = edge.To
+		}
+	}
+	require.Equal(t, map[string]string{
+		lib + "::check":   lib + "::Outcome.rollback",
+		bin + "::check":   "unresolved::rust_assert_field/crate::Outcome/field:rollback",
+		child + "::check": "unresolved::rust_assert_field/Outcome/field:rollback",
+	}, got)
+}
+
+// In a child module a `use` path is relative to that module, or names an
+// external crate; only `self::` and `crate::` prove a local owner. A leading
+// `::` always names an external crate.
+func TestRustAssertedFieldsKeepImportScope(t *testing.T) {
+	const child = "demo/src/a.rs"
+	const lib = "demo/src/lib.rs"
+	const outcome = "pub struct Outcome { pub rollback: bool }"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub mod a; pub mod b; pub mod inner; pub mod foreign;
+use ::foreign::Outcome;
+fn make() -> Outcome { todo!() }
+#[test]
+fn absolute() { let o = make(); assert!(o.rollback); }`,
+		child: `pub mod inner;
+use self::inner::Outcome;
+fn make() -> Outcome { todo!() }
+#[test]
+fn relative() { let o = make(); assert!(o.rollback); }`,
+		"demo/src/b.rs": `use foreign::Outcome;
+fn make() -> Outcome { todo!() }
+#[test]
+fn bare() { let o = make(); assert!(o.rollback); }`,
+		"demo/src/a/inner.rs": outcome,
+		"demo/src/inner.rs":   outcome,
+		"demo/src/foreign.rs": outcome,
+	})
+	resolveRustAssertedFields(g, nil)
+	got := make(map[string]string)
+	for edge := range g.EdgesByKind(graph.EdgeReferences) {
+		if edge.Meta["via"] == rustAssertedFieldVia {
+			got[edge.From] = edge.To
+		}
+	}
+	require.Equal(t, "demo/src/a/inner.rs::Outcome.rollback", got[child+"::relative"])
+	require.True(t, strings.HasPrefix(got["demo/src/b.rs::bare"], "unresolved::"), got["demo/src/b.rs::bare"])
+	require.True(t, strings.HasPrefix(got[lib+"::absolute"], "unresolved::"), got[lib+"::absolute"])
 }

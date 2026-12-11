@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -129,6 +130,7 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 // --- Deferred match buffers ----------------------------------------
 
 type rustDeferredCall struct {
+	librarySite   rustLibraryResultSite
 	name          string
 	receiver      string // selector receiver text (empty for plain/path calls)
 	receiverChain string // qualified factory followed by method names, from the AST
@@ -191,6 +193,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		Language: "rust",
 	}
 	fileID := fileNode.ID
+	if path.Base(filePath) == "lib.rs" {
+		if modules := rustLibraryDefaultModules(root, src); modules != "" {
+			fileNode.Meta = map[string]any{"rust_default_library_modules": modules}
+		}
+	}
+	testFile := rustLibraryResultTestFile(filePath)
 	result.Nodes = append(result.Nodes, fileNode)
 
 	seen := make(map[string]bool)
@@ -264,6 +272,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			emitRustExternCrate(m.Captures["xcrate.def"].Node, filePath, fileID, src, result)
 
 		case m.Captures["impl.def"] != nil:
+			rustRecordTraitImplReceiver(fileNode, m.Captures["impl.def"].Node, src)
 			before := len(result.Edges)
 			emitRustImplBlock(m.Captures["impl.def"].Node, filePath, src, result, annotationSeen)
 			implBlockEdges = append(implBlockEdges, result.Edges[before:]...)
@@ -325,7 +334,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
+			var librarySite rustLibraryResultSite
+			if testFile {
+				librarySite = rustLibraryResultReceiver(m.Captures["callm.receiver"].Node, src)
+			}
 			calls = append(calls, rustDeferredCall{
+				librarySite:   librarySite,
 				name:          m.Captures["callm.method"].Text,
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
@@ -368,7 +382,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 		case m.Captures["callgm.expr"] != nil:
 			expr := m.Captures["callgm.expr"]
+			var librarySite rustLibraryResultSite
+			if testFile {
+				librarySite = rustLibraryResultReceiver(m.Captures["callgm.receiver"].Node, src)
+			}
 			calls = append(calls, rustDeferredCall{
+				librarySite:   librarySite,
 				name:          m.Captures["callgm.method"].Text,
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
@@ -498,14 +517,14 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				From: callerID, To: graph.UnresolvedMarker + target,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
-			if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
-				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
-				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
-			} else if c.selfField != "" {
+			if c.selfField != "" {
 				// The Rust scope pass walks the field types. An unknown field
 				// receiver cannot borrow the enclosing impl's method owner.
 				edge.Meta = map[string]any{"rust_recv_expr": c.selfField}
 				edge.To = "unresolved::rust_self_field/" + c.selfField + "." + c.name
+			} else if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
+				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
+				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
 			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
@@ -515,6 +534,10 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				} else {
 					stampFactoryChainReceiver(edge, c.receiver, chainType)
 				}
+			}
+			if site := c.librarySite; site.owner != "" && edge.Meta == nil {
+				edge.Meta = map[string]any{"via": rustLibraryResultVia, "rust_library_owner": site.owner,
+					"rust_library_factory": site.factory, "rust_library_method": c.name}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can
 			// bind a `self.method()` selector to the enclosing impl type
@@ -584,7 +607,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
-	emitRustVariantUses(root, funcRanges, fileID, filePath, src, result)
+	emitRustVariantUses(root, fileID, filePath, src, result)
 	emitRustStdCalls(root, funcRanges, filePath, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
@@ -631,6 +654,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		}
 		applyRustFnQualifiers(meta, def.Node, src)
 		applyRustScopeMod(meta, def.Node, src)
+		rustLibraryResultStamp(meta, def.Node, implType, src)
 		if impl := def.Node.Parent().Parent(); rustAtFileRoot(impl) {
 			meta["rust_file_root"] = true
 		}
@@ -1422,6 +1446,14 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 		meta["doc"] = doc
 	}
 	meta["type_flavor"] = "struct"
+	if rustAtFileRoot(def.Node) && def.Node.ChildByFieldName("type_parameters") == nil && rustVisibility(def.Node, src) == VisibilityPublic {
+		meta["rust_library_owner"] = true
+		for _, attr := range rustCollectAttributes(def.Node) {
+			if containsRustIdentifier(attr.Content(src), "cfg") || containsRustIdentifier(attr.Content(src), "cfg_attr") {
+				delete(meta, "rust_library_owner")
+			}
+		}
+	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
@@ -1667,8 +1699,13 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// tell a transparent forward from a private `use`. A plain `use`
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
-		if parent := def.Node.Parent(); parent != nil && parent.Type() != "source_file" {
+		if !rustAtFileRoot(def.Node) {
 			edge.Meta["rust_use_non_root"] = true
+		} else if len(rustCollectAttributes(def.Node)) == 0 {
+			edge.Meta["rust_library_use"] = "local"
+			if rustVisibility(def.Node, src) == VisibilityPublic {
+				edge.Meta["rust_library_use"] = "public"
+			}
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
 			edge.Meta["reexport"] = true
@@ -1857,6 +1894,7 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		// surface and invites the dead-code pass to over-reach.
 		"visibility": rustEnclosingTraitVisibility(def.Node, src),
 	}
+	rustLibraryStampValueSelf(meta, def.Node, src)
 	applyRustFnQualifiers(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {

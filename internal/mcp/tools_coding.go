@@ -190,7 +190,8 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("mutation_status",
-			mcp.WithDescription("Reports what a file mutation actually did, after the fact. Use it when an edit_file / write_file / edit_symbol call was abandoned at its deadline (\"the work may still complete in the background\"): instead of retrying blindly, ask here. Returns disk_status (committed / not_applied / failed / in_flight) separately from graph_status (fresh / pending / stale / failed), because the bytes reaching disk and the graph catching up are different questions. Only graph_status=pending resolves on its own: graph_status_terminal and graph_note say whether the value can still change, so do not wait on a terminal one. disk_status=committed means the edit is already applied — re-applying it by any route would duplicate it. Select a record by receipt, by mutation_id, or by path; with no argument it lists the most recent mutations. Receipts are retained for 30 minutes."),
+			mcp.WithDescription("Reports what a file mutation actually did, after the fact. Use it when an edit_file / write_file / edit_symbol call was abandoned at its deadline (\"the work may still complete in the background\"): instead of retrying blindly, ask here. Returns disk_status (committed / not_applied / failed / in_flight) separately from graph_status (fresh / pending / stale / failed; a batch by transaction_id may report untracked: replay it under the same ID), because the bytes reaching disk and the graph catching up are different questions. Only graph_status=pending resolves on its own: graph_status_terminal and graph_note say whether the value can still change, so do not wait on a terminal one. disk_status=committed means the edit is already applied — re-applying it by any route would duplicate it. Select a record by receipt, by mutation_id, or by path; with no argument it lists the most recent mutations. Receipts are retained for 30 minutes."),
+			mcp.WithString("transaction_id", mcp.Description("edit.batch transaction_id (yours or the one returned). Read-only: never replays writes or admits publication.")),
 			mcp.WithString("receipt", mcp.Description("Mutation commit id (`commit-N`) from an edit response (`mutation_receipt`) or the `mutation_commit=` block on an abandoned-call error. Also accepts graph freshness receipt ids (`mutation-N`) printed by freshness refusals.")),
 			mcp.WithString("mutation_id", mcp.Description("Caller-chosen idempotency key passed to the original edit. Also accepts graph freshness receipt ids (`mutation-N`) when no caller key matches; prefer the receipt field for those ids.")),
 			mcp.WithString("path", mcp.Description("File path — returns the most recent mutation recorded for it. Use when the response was lost entirely and no receipt id was ever seen.")),
@@ -889,23 +890,35 @@ func (s *Server) suggestSymbolIDs(ctx context.Context, id string) string {
 }
 
 func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
-	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
-	}
-	ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
-
-	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
-		ctx, err = s.ensureProjected(ctx, []string{parts[0]})
-		if err != nil {
-			if errors.Is(err, errProjectedSourceMoved) {
-				return nil, err
-			}
-			return mcp.NewToolResultError(err.Error()), nil
+	var node *graph.Node
+	var id string
+	view := requestViewFromContext(ctx)
+	linked := view != nil && view.linkedSymbolSource != nil
+	if linked {
+		node = view.linkedSymbolSource.node
+		id = node.ID
+		snapshot, _ := overlayRequestSnapshotFromContext(ctx)
+		if req.GetString("id", "") != id || OverlayViewFromContext(ctx) != nil || (snapshot != nil && len(snapshot.files) != 0) {
+			return linkedSymbolSourcePending(), nil
 		}
+	} else {
+		var err error
+		id, err = s.symbolIDArg(ctx, req)
+		if err != nil {
+			return mcp.NewToolResultError("id is required"), nil
+		}
+		ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
+		if file, _, ok := strings.Cut(id, "::"); ok {
+			ctx, err = s.ensureProjected(ctx, []string{file})
+			if err != nil {
+				if errors.Is(err, errProjectedSourceMoved) {
+					return nil, err
+				}
+				return s.metadataReadError(ctx, req, err), nil
+			}
+		}
+		node = s.engineFor(ctx).GetSymbol(id)
 	}
-
-	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil || !s.nodeInSessionScope(ctx, node) {
 		// During bulk admission, a miss and a scoped-out node must carry
 		// the same retryable result. Suggestions need the missing indexes.
@@ -920,7 +933,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return nil, err
 		}
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
 			return removedProjectedSymbolGuidance(id, true), nil
@@ -999,6 +1012,9 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		}
 		ns, err := s.readNodeSource(ctx, node, absPath)
 		if err != nil {
+			if linked {
+				return linkedSymbolSourcePending(), nil
+			}
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
 			}
@@ -1515,11 +1531,10 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 			continue
 		}
 
-		// Fast path: use the persistent EdgeTests edges that the
-		// indexer's test-edge pass attached to the graph. A direct
-		// inverse-edge walk is one hop instead of the BFS-on-EdgeCalls
-		// that this tool used to do, and it's exact (no isTestFile
-		// post-filter needed).
+		// Direct testers come from the persistent EdgeTests edges that the
+		// indexer's test-edge pass attached to the graph. Those only link
+		// tests that call the symbol themselves, so the caller walk below
+		// still runs to find tests that reach it through other code.
 		if testers := s.engineFor(ctx).GetTesters(id); len(testers) > 0 {
 			for _, tn := range testers {
 				if tn == nil {
@@ -1533,11 +1548,10 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 					testFiles[tn.FilePath][tn.Name] = true
 				}
 			}
-			continue
 		}
 
-		// Fallback for graphs that haven't been re-indexed since the
-		// EdgeTests pass shipped, or for indirect coverage (depth > 1).
+		// Indirect coverage (depth > 1), and graphs that haven't been
+		// re-indexed since the EdgeTests pass shipped.
 		// Keep metadata: inline tests have an is_test stamp but no test filename.
 		callers := s.engineFor(ctx).GetCallers(id, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
 		for _, cn := range callers.Nodes {
@@ -2827,9 +2841,58 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
+	// Graph-backed edits in a pending file are provisional too: its current
+	// line can have a different binding even when the spelling still matches.
+	pendingFiles := make(map[string]bool, len(gaps))
+	for _, gap := range gaps {
+		pendingFiles[s.repoRelative(gap.path)] = true
+	}
+
+	// 1b. C++ methods: the in-class declaration (not a graph node) and, for a
+	// virtual method, the rest of its override family. See rename_cpp.go.
+	var usageEdges []*graph.Edge
+	if isCppMethodNode(node) {
+		plan, refusal := s.planCppMethodRename(ctx, s.engineFor(ctx), node, resolvePath)
+		if refusal != "" {
+			return mcp.NewToolResultError("rename refused: " + refusal), nil
+		}
+		// A provisional edit is reported but never written. Leaving a
+		// declaration or a family member behind does not compile, so a
+		// pending file among them refuses the whole rename instead.
+		for _, site := range append([]cppRenameSite{{file: node.FilePath, line: node.StartLine, reason: "definition"}}, plan.sites...) {
+			if pendingFiles[site.file] {
+				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) is in a file whose relations are still pending, so it could only be a provisional edit; retry once the file is reindexed", site.file, site.line, site.reason)), nil
+			}
+		}
+		for _, site := range plan.sites {
+			key := fmt.Sprintf("%s:%d", site.file, site.line)
+			if editSeen[key] {
+				continue
+			}
+			srcLine := s.readSingleLineAt(ctx, resolvePath(site.file), site.line)
+			newText, ok := rewrite(srcLine)
+			if !ok {
+				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) does not name %s", site.file, site.line, site.reason, oldName)), nil
+			}
+			editSeen[key] = true
+			edits = append(edits, renameEdit{
+				File:       site.file,
+				Line:       site.line,
+				OldText:    srcLine,
+				NewText:    newText,
+				Confidence: "high",
+				Reason:     site.reason,
+			})
+		}
+		for _, m := range plan.members {
+			usageEdges = append(usageEdges, s.engineFor(ctx).FindUsages(m.ID).Edges...)
+		}
+	}
+
 	// 2. All graph usages (calls, references, instantiates).
 	usages := s.engineFor(ctx).FindUsages(id)
-	for _, edge := range usages.Edges {
+	usageEdges = append(append([]*graph.Edge(nil), usages.Edges...), usageEdges...)
+	for _, edge := range usageEdges {
 		if edge.Line == 0 {
 			continue
 		}
@@ -2929,12 +2992,6 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
-	// Graph-backed edits in a pending file are provisional too: its current
-	// line can have a different binding even when the spelling still matches.
-	pendingFiles := make(map[string]bool, len(gaps))
-	for _, gap := range gaps {
-		pendingFiles[s.repoRelative(gap.path)] = true
-	}
 	var verified, provisional []renameEdit
 	for _, edit := range edits {
 		if pendingFiles[edit.File] {
@@ -3097,6 +3154,12 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
+		var receipt string
+		if node, receipt = s.pendingSymbolTarget(ctx, id); receipt != "" {
+			return symbolEditPendingResult(id, receipt), nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
 	}
 
@@ -3118,7 +3181,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// Replay under the path lock, before the snapshot read: once the edit has
 	// landed old_source no longer matches, so an un-replayed retry would be
 	// refused rather than answered with the original result.
-	fingerprint := mutationFingerprint("edit_symbol", id, absPath, oldSource, newSource)
+	fingerprint := mutationFingerprint(mutationID, "edit_symbol", id, absPath, oldSource, newSource)
 	if replay, conflict, matched := s.replayMutationAfterPathRelease(ctx, mutationID, fingerprint, releaseMutation); matched {
 		if conflict != "" {
 			return mcp.NewToolResultError(conflict), nil
@@ -3154,6 +3217,18 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	start, end, locateErr := s.symbolLinesUnderLock(ctx, node, absPath, content)
 	if locateErr != nil {
+		var ambiguity *symbolProjectionAmbiguity
+		if errors.As(locateErr, &ambiguity) {
+			if receipt := s.pendingSymbolEditReceipt(ctx, node, ambiguity.entry); receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
+		} else if errors.Is(locateErr, errSymbolAmbiguous) {
+			// No projection of these bytes answered, and the graph rows the
+			// bytes were compared with may predate a publication in flight.
+			if receipt := s.pendingPathReceipt(ctx, node, absPath); receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
+		}
 		return mcp.NewToolResultError(locateErr.Error()), nil
 	}
 	resolved := *node

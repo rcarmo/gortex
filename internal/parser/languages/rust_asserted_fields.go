@@ -8,9 +8,6 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// Track immutable, simple lets and field operands of the standard assertions
-// in a function's outer block. In particular, token trees inside other macros
-// and formatting arguments do not prove a read by the test.
 const rustAssertArcBinding = "std-arc:"
 
 type rustAssertArcSite struct {
@@ -18,6 +15,9 @@ type rustAssertArcSite struct {
 	line                     int
 }
 
+// Track immutable, simple lets and field operands of the standard assertions
+// in a function's outer block. In particular, token trees inside other macros
+// and formatting arguments do not prove a read by the test.
 func emitRustAssertedFields(root *sitter.Node, ranges []funcRange, file string, src []byte, result *parser.ExtractionResult) map[rustAssertArcSite]string {
 	var arcSites map[rustAssertArcSite]string
 	m := rustAssertionModule{src: src, blocked: map[string]bool{}, funcs: map[string]*sitter.Node{}, arcNames: map[string]bool{}}

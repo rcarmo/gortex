@@ -11,7 +11,10 @@ import (
 // re-export paths. It never falls back to a repository-wide basename.
 func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string) *graph.Node {
 	crate, module := rustTraitCrateAndModule(caller.FilePath)
-	testRoot, integration := rustNamedTypeIntegrationRoot(caller.FilePath)
+	if rustNamedTypeInBinary(crate, caller.FilePath) {
+		return nil
+	}
+	testRoot, integration := rustIntegrationTestRoot(caller.FilePath)
 	if integration {
 		crate, module = testRoot, ""
 	}
@@ -25,9 +28,16 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			if qualified {
 				raw += "::" + tail
 			}
-			// Relative use paths are crate paths in normal Rust modules.
-			module = ""
+			// Only explicit local qualifiers prove an import in a child module.
+			// A bare head can instead name an external crate. Keep the child
+			// module for self::; crate:: is normalised below.
+			if module != "" && !strings.HasPrefix(raw, "self::") && !strings.HasPrefix(raw, "crate::") {
+				return nil
+			}
 		}
+	}
+	if strings.HasPrefix(raw, rustAbsoluteImport+"::") {
+		return nil
 	}
 	if integration {
 		manifest := g.GetNode(path.Join(crate, "Cargo.toml"))
@@ -49,8 +59,8 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			}
 		}
 	}
-	if unqualified, ok := strings.CutPrefix(raw, "crate::"); ok {
-		raw = unqualified
+	if strings.HasPrefix(raw, "crate::") {
+		raw = strings.TrimPrefix(raw, "crate::")
 		module = ""
 	}
 	raw = strings.TrimPrefix(raw, "self::")
@@ -64,7 +74,7 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			continue
 		}
 		nodeCrate, nodeModule := rustTraitCrateAndModule(n.FilePath)
-		if nodeCrate != crate {
+		if nodeCrate != crate || rustNamedTypeInBinary(nodeCrate, n.FilePath) {
 			continue
 		}
 		exact := name
@@ -82,7 +92,17 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 	return owner
 }
 
-func rustNamedTypeIntegrationRoot(file string) (string, bool) {
+// A package's conventional binaries are separate crate roots. The library
+// proof cannot tell which modules a binary declares, so do not use their paths
+// as library modules or resolve their crate-relative types against the library.
+func rustNamedTypeInBinary(crate, file string) bool {
+	src := path.Join(crate, "src") + "/"
+	file = strings.Trim(strings.ReplaceAll(file, "\\", "/"), "/")
+	rel, ok := strings.CutPrefix(file, src)
+	return ok && (rel == "main.rs" || strings.HasPrefix(rel, "bin/"))
+}
+
+func rustIntegrationTestRoot(file string) (string, bool) {
 	if strings.Contains(file, "/src/") || strings.HasPrefix(file, "src/") {
 		return "", false
 	}

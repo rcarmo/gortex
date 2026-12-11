@@ -69,6 +69,10 @@ func ResolveRustScopeCalls(g graph.Store) int {
 // sweeps. The module-import, trait-override, alias, and field scans keep
 // their own streams — their kinds are not part of the shared walks.
 func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
+	return resolveRustScopeCallsWithLibrary(g, cands, true)
+}
+
+func resolveRustScopeCallsWithLibrary(g graph.Store, cands *frameworkPassCandidates, includeLibrary bool) int {
 	if g == nil {
 		return 0
 	}
@@ -78,6 +82,9 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// graph has no unresolved Rust call edges.
 	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
 	bound += resolveRustAssertedArc(g, cands)
+	if includeLibrary {
+		bound += resolveRustLibraryResultReceivers(g, cands)
+	}
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {
@@ -280,6 +287,8 @@ type rustScopeIndex struct {
 	// typeAliases follows file-scoped use aliases and crate-visible re-export
 	// chains before owner and trait lookup. Ambiguous aliases fail closed.
 	typeAliases *rustTypeAliasIndex
+	// Built lazily only for Arc trait-object calls.
+	arcImplTraits map[rustNameKey]bool
 	// freeFuncsByName: (repo, name) → free function nodes.
 	freeFuncsByName map[rustNameKey][]*graph.Node
 	// paramsByOwner: caller function/method ID → set of param names,

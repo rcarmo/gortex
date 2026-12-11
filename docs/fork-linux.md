@@ -81,3 +81,8 @@ and GNU AArch64 cross compilers (`gcc-aarch64-linux-gnu` and
 omit `qemu-aarch64` for the ARM64 smoke test. Use `WEB_DIST=/path/to/out` if the
 web repo is not next to `gortex`. Upstream's Go build targets still work without
 web assets.
+
+Native watcher startup waits up to five seconds for the backend to become
+ready. Set `GORTEX_WATCHER_BACKEND_READY_TIMEOUT` to a positive Go duration
+(for example `15s`) for slower mounts. `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT`
+only controls the Darwin marker barrier after backend readiness.

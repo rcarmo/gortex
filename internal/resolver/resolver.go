@@ -294,7 +294,7 @@ func recordIncomingAdmission(stats *ResolveStats, keys []string, fact graph.Inco
 // incomingAdmissionChargeKey is the identity of one admission's key set: the
 // deduplicated keys in sorted order, hashed so the bookkeeping entry stays a
 // fixed 64 hex characters whatever the frontier's size. The two legs of a pass
-// build their stub keys independently (the frontier's appendStubKey walk vs
+// build their stub keys independently (the frontier's incomingStubKeys walk vs
 // resolveIncomingLocked's per-node walk), so they agree on the SET and not on
 // the order — sorting is what makes them the same charge.
 //
@@ -582,6 +582,10 @@ type Resolver struct {
 	// language; unlike the former nodesByName scan it never crosses repositories.
 	nodesByRepoLanguageName map[resolverNameLookupScope]map[string][]*graph.Node
 	nodesByRepoName         map[string]map[string][]*graph.Node
+	// nameLookupKeepsAllKinds makes the name warm-up read every kind for Go
+	// bare-name references too, as it did before goBareNameIgnoredKinds;
+	// tests compare the two.
+	nameLookupKeepsAllKinds bool
 	// nodesByExternLanguageName is the authoritative global candidate cache for
 	// explicit extern targets. Its language-family key prevents same-named Go,
 	// Python, and other definitions from leaking into one another while retaining
@@ -4193,17 +4197,7 @@ func collectIncrementalFileFrontierKeys(
 	if g == nil {
 		return frontier
 	}
-	seenPaths := make(map[string]struct{}, len(filePaths))
-	for _, path := range filePaths {
-		if path == "" {
-			continue
-		}
-		if _, duplicate := seenPaths[path]; duplicate {
-			continue
-		}
-		seenPaths[path] = struct{}{}
-		frontier.paths = append(frontier.paths, path)
-	}
+	frontier.paths = incrementalFilePaths(filePaths)
 	if len(frontier.paths) == 0 {
 		return frontier
 	}
@@ -4226,17 +4220,6 @@ func collectIncrementalFileFrontierKeys(
 		}
 	}
 
-	seenStubKeys := make(map[string]struct{})
-	appendStubKey := func(key string) {
-		if key == "" {
-			return
-		}
-		if _, duplicate := seenStubKeys[key]; duplicate {
-			return
-		}
-		seenStubKeys[key] = struct{}{}
-		frontier.stubKeys = append(frontier.stubKeys, key)
-	}
 	for _, path := range frontier.paths {
 		for _, node := range frontier.nodesByFile[path] {
 			if node == nil {
@@ -4247,24 +4230,23 @@ func collectIncrementalFileFrontierKeys(
 					frontier.pending = append(frontier.pending, edge)
 				}
 			}
-			if node.Name == "" || !graph.IsReferenceableSymbol(node.Kind) {
-				continue
-			}
-			// The four name-owned forms are one contract. This builder is
-			// the batched incremental path's incoming leg, and it was the
-			// last one still hand-building the bare pair: a member
-			// reference parked under a wildcard form stayed pending until
-			// the next whole-graph resolve.
-			for _, key := range graph.UnresolvedNameCandidateIDs(node) {
-				appendStubKey(key)
-			}
 		}
 	}
+	// PreflightIncomingFiles builds its key set through the same helper, so
+	// its admission answer is the one this leg would reach.
+	var extra []string
 	if extraKeys != nil {
-		for _, key := range extraKeys(frontier.paths, frontier.nodesByFile) {
-			appendStubKey(key)
-		}
+		extra = extraKeys(frontier.paths, frontier.nodesByFile)
 	}
+	frontier.stubKeys = incomingStubKeys(func(yield func(*graph.Node) bool) {
+		for _, path := range frontier.paths {
+			for _, node := range frontier.nodesByFile[path] {
+				if !yield(node) {
+					return
+				}
+			}
+		}
+	}, extra)
 	frontier.outgoingPending = len(frontier.pending)
 	frontier.outgoingCollect = time.Since(outgoingStarted)
 	if carryFor != nil {
@@ -4292,12 +4274,7 @@ func collectIncrementalFileFrontierKeys(
 		// read in full: a carried key admits only restubbed references, and
 		// the restub mark rides the edge Meta, which the identity projection
 		// omits.
-		idsByStub, fact, err := graph.AdmitIncomingRowsBounded(
-			context.Background(),
-			func(keys []string) map[string][]graph.EdgeIdentity {
-				return graph.InEdgeIdentitiesByNodeIDs(g, keys)
-			},
-			frontier.stubKeys, nil)
+		idsByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		frontier.incomingIDs = time.Since(incomingStarted)
 		parked := make([]string, 0)
@@ -4333,12 +4310,7 @@ func collectIncrementalFileFrontierKeys(
 			}
 		}
 	} else if lightweightIncoming {
-		inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-			context.Background(),
-			func(keys []string) map[string][]graph.EdgeIdentity {
-				return graph.InEdgeIdentitiesByNodeIDs(g, keys)
-			},
-			frontier.stubKeys, nil)
+		inByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		for _, key := range frontier.stubKeys {
 			for _, identity := range inByStub[key] {
@@ -5496,6 +5468,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	if resolutionExempt(e) {
 		return oldTo, false
 	}
+	// Resolution processes the edge now, whichever path binds it or leaves
+	// it unresolved: it no longer waits as a parked reference.
+	graph.ClearParkedPrevTo(e)
 	var priorBinding, priorModule string
 	if e.Meta != nil {
 		if v, ok := e.Meta[graph.JSPendingBindingMeta]; ok {
@@ -5626,6 +5601,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// The Rust scope pass can follow the declared fields. Generic
 		// selector fallback would instead borrow the caller's impl owner.
 		stats.Unresolved++
+	case strings.HasPrefix(target, "rust_assert_arc/"):
+		// Only the Rust scope pass can prove the standard Arc receiver.
+		stats.Unresolved++
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
 		r.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
@@ -5730,6 +5708,21 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	// Python absolute imports carry a dotted module path, which the
 	// directory match below cannot read — see python_absolute_imports.go.
 	if r.resolvePythonModuleExtern(e, importPath, symbol, callerRepo, stats) {
+		return
+	}
+	// A Python per-name import (`from mod import name`) that names no
+	// indexed function or class. A third-party name belongs to its module
+	// like the statement-level import edge; a `dep::` stub would invent a
+	// dependency per imported name. A name from a module in the repository
+	// (a submodule, a constant, a re-export) stays unresolved: module
+	// attribution would record `external::<mod>` as a pypi package.
+	if module, ok := pythonFromImportModule(e, importPath, symbol); ok {
+		if r.pythonModuleInRepo(e, module) {
+			stats.Unresolved++
+			return
+		}
+		e.To = "external::" + module
+		stats.External++
 		return
 	}
 	goOwnership := r.goImportGateForEdge(e, importPath)
@@ -6380,7 +6373,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
 			c.FilePath != "" && c.FilePath == e.FilePath {
-			if sameFile == nil {
+			// A function and a method may share a name in one file. Where a
+			// bare name never reaches a method, the function is the callee.
+			if sameFile == nil || (sameFile.Kind == graph.KindMethod &&
+				c.Kind == graph.KindFunction && bareCallSkipsMethods(c.Language)) {
 				sameFile = c
 			}
 			sameFileCount++
@@ -6686,9 +6682,11 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
 // node when the receiver type is known. Returns true when a field
-// candidate was picked — caller falls back to method resolution
-// otherwise (handles cases where the extractor labelled the edge as a
-// write but the runtime target is actually a method/property).
+// candidate was picked, or when the edge is left unresolved on purpose
+// because the same-directory fallback is ambiguous — caller falls back
+// to method resolution otherwise (handles cases where the extractor
+// labelled the edge as a write but the runtime target is actually a
+// method/property).
 func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *ResolveStats) bool {
 	receiverType := edgeReceiverType(e)
 	candidates := r.cachedFindNodesByNameInRepoForEdge(fieldName, r.callerRepoPrefix(e), e)
@@ -6748,14 +6746,38 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	}
 
 	// Pass 4: same-directory field of any owner type — last resort
-	// before falling through to method resolution.
+	// before falling through to method resolution. A directory match alone
+	// cannot choose between two Go fields of this name: the edge stays
+	// unresolved rather than landing on whichever was found first, and
+	// does not fall through to a same-named method either, unless the
+	// receiver type is known.
+	var local *graph.Node
+	goFields := 0
 	for _, c := range candidates {
-		if c.Kind == graph.KindField && r.dirFor(c.FilePath) == callerDir {
-			e.To = c.ID
-			e.Confidence = 0.6
-			stats.Resolved++
-			return true
+		if c.Kind != graph.KindField || r.dirFor(c.FilePath) != callerDir {
+			continue
 		}
+		if local == nil {
+			local = c
+		}
+		if c.Language == "go" {
+			goFields++
+		}
+	}
+	if goFields > 1 {
+		if receiverType != "" {
+			// A known receiver may name a method of that type: let method
+			// resolution decide instead of refusing here.
+			return false
+		}
+		stats.Unresolved++
+		return true
+	}
+	if local != nil {
+		e.To = local.ID
+		e.Confidence = 0.6
+		stats.Resolved++
+		return true
 	}
 	return false
 }

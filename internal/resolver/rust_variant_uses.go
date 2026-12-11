@@ -8,7 +8,6 @@ import (
 )
 
 const rustVariantPrefix = "rust_variant::"
-
 const rustAbsoluteImport = "!absolute"
 
 var rustAbsoluteUseGroupItem = regexp.MustCompile(`([,{]\s*)::`)

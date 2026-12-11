@@ -578,6 +578,12 @@ type ViewsConfig struct {
 	// MaxBytesPerGraph caps the total recorded payload size, in bytes, of
 	// one graph's ref-view generations. Zero takes the shipped budget.
 	MaxBytesPerGraph int64 `mapstructure:"max_bytes_per_graph" yaml:"max_bytes_per_graph,omitempty"`
+	// SupersededChainRetention is how many replaced dedicated base chains per
+	// graph survive the retirement sweep, so a revert re-adopts a chain
+	// instead of rebuilding it. Zero takes the shipped window (2); a negative
+	// value keeps none, which lets the store shrink as fast as the payload
+	// can be retired.
+	SupersededChainRetention int `mapstructure:"superseded_chain_retention" yaml:"superseded_chain_retention,omitempty"`
 	// LazyWorktreeActivation keeps a linked worktree discovered while the
 	// daemon is running dormant until a session or query selects it, the same
 	// way the startup inventory is always deferred. Off by default: a `git
@@ -907,6 +913,19 @@ type IndexConfig struct {
 	// path-shaped string literal. Empty by default. Configured under
 	// `index.http_client_aliases` in .gortex.yaml.
 	HTTPClientAliases []string `mapstructure:"http_client_aliases" yaml:"http_client_aliases,omitempty"`
+	// CppIgnoreMacros names C and C++ macros the parser should read as if
+	// they expanded to nothing. Gortex parses without the build's
+	// preprocessor, so an export or attribute macro in a declaration head
+	// (class MYLIB_EXPORT Widget, MYLIB_INLINE int f()) otherwise reads as
+	// a type name and can cost the declaration.
+	// An entry is a macro name, optionally with one leading or trailing `*`
+	// wildcard (`*_EXPORT`, `MYLIB_*`); the argument list after a use is
+	// dropped with it. Unreal Engine reflection and export macros are
+	// handled without configuration. A change to the list applies to a
+	// file when it is next extracted (when it changes or on a reindex).
+	// Empty by default. Configured under `index.cpp_ignore_macros` in
+	// .gortex.yaml.
+	CppIgnoreMacros []string `mapstructure:"cpp_ignore_macros" yaml:"cpp_ignore_macros,omitempty" json:",omitempty"`
 	// ExtractorPlugins registers external post-parse extractor passes —
 	// the "add a custom extractor without forking Gortex" entry point.
 	// Each spec names a language + file extensions and an external

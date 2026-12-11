@@ -39,7 +39,7 @@ func (b *startupTestBackend) Close() { b.closed.Store(true) }
 // repo's update mechanism and a degraded reason an operator can see, instead
 // of failing and leaving the repo with no fsnotify and no poller.
 func TestWatcherStart_ReadyTimeoutFallsBackToPoller(t *testing.T) {
-	t.Setenv("GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT", "50ms")
+	t.Setenv("GORTEX_WATCHER_BACKEND_READY_TIMEOUT", "50ms")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "main.go")
 	writeTestFile(t, path, "package main\n\nfunc Before() {}\n")
@@ -139,5 +139,20 @@ func TestWatcherStart_EarlyNativeErrorOwnsOutcome(t *testing.T) {
 				require.Equal(t, []string{reason}, pushed)
 			})
 		})
+	}
+}
+
+func TestWatcherReadinessAndDarwinMarkerHaveSeparateBudgets(t *testing.T) {
+	t.Setenv("GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT", "1ns")
+	t.Setenv("GORTEX_WATCHER_BACKEND_READY_TIMEOUT", "")
+	if got := backendReadinessTimeout(); got != backendReadyTimeoutDefault {
+		t.Fatalf("marker timeout changed native readiness: %v", got)
+	}
+	t.Setenv("GORTEX_WATCHER_BACKEND_READY_TIMEOUT", "50ms")
+	if got := backendReadinessTimeout(); got != 50*time.Millisecond {
+		t.Fatalf("native readiness override ignored: %v", got)
+	}
+	if got := startupBarrierTimeout(); got != time.Nanosecond {
+		t.Fatalf("native readiness changed marker timeout: %v", got)
 	}
 }
