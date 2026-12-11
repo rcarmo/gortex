@@ -264,6 +264,21 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 			return nil, true, err
 		}
 		all := g.GetInEdgesByNodeIDs(ids)
+		remaining := limit
+		for _, id := range ids {
+			remaining -= len(all[id])
+			if remaining < 0 {
+				break
+			}
+		}
+		if remaining >= 0 {
+			// With every edge available, preserve the reader's first-edge
+			// representative. In particular a later call only upgrades files.
+			return all, false, nil
+		}
+		// The caller owns ids. Use the same order to choose and consume the
+		// prefix, even when the previous complete tier enumerated IDs differently.
+		sort.Strings(ids)
 		out := make(map[string][]*graph.Edge, len(all))
 		count := 0
 		for _, id := range ids {

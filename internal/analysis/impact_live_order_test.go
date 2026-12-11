@@ -53,6 +53,7 @@ func TestLiveImpactCutsAnOrderedVisibleFrontier(t *testing.T) {
 	require.True(t, got.Truncated)
 	require.Len(t, got.ByDepth[1], 2)
 	require.Len(t, got.ByDepth[2], maxImpactEntriesPerTier-1)
-	require.Equal(t, want, got, "the cut and all deeper frontiers should ignore physical edge order")
+	require.ElementsMatch(t, want.ByDepth[1], got.ByDepth[1], "the complete tier retains encounter order")
+	require.Equal(t, want.ByDepth[2], got.ByDepth[2], "the capped tier has a stable prefix and order")
 	require.Equal(t, "z", shuffled["seed"][0].From, "must not reorder reader-owned edges")
 }
